@@ -4,8 +4,8 @@ const {getLogger} = pkg;
 import fs from 'fs';
 import path from 'path';
 
-// eslint-disable-next-line node/no-unpublished-import
-import CloudflareR2Adapter, {FileInfo} from '../src';
+// eslint-disable-next-line n/no-unpublished-import
+import CloudflareR2Adapter from '../src';
 
 const log = getLogger('content_importer');
 setLogLevel(log, 'GHOST_STORAGE_ADAPTER_R2_LOG_LEVEL');
@@ -26,6 +26,9 @@ function setLogLevel(logger: Logger, envVariable: string) {
       break;
     case 'error':
       logger.setLevel('error');
+      break;
+    case 'silent':
+      logger.setLevel('silent');
       break;
     default:
       logger.setLevel('info');
@@ -55,8 +58,10 @@ function stripEndingSlash(s: string): string {
 }
 
 export class ContentImporter {
+  constructor(private readonly adapter?: CloudflareR2Adapter) {}
+
   async run(contentDirParent: string) {
-    const adapter = new CloudflareR2Adapter();
+    const adapter = this.adapter ?? new CloudflareR2Adapter();
     const files = getAllFiles(contentDirParent, []);
 
     for (const filePath of files) {
@@ -74,17 +79,9 @@ export class ContentImporter {
         (stripEndingSlash(contentDirParent) + '/content/images/').length
       );
 
-      await adapter.save(
-        {
-          name: name,
-          path: filePath,
-          originalPath: `content/images/${name}`,
-          targetDir: `/var/lib/ghost/content/images/${name}`,
-          newPath: `/content/images/${name}`,
-          type: '',
-        },
-        `/var/lib/ghost/content/images/${name.slice(0, 'YYYY/MM'.length)}`
-      );
+      // Keeps the original path (YYYY/MM/name) and overwrites existing objects,
+      // so the importer can be re-run safely.
+      await adapter.importFile(filePath, name);
     }
   }
 }

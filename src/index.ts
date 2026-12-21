@@ -1,26 +1,32 @@
 import StorageBase from 'ghost-storage-base';
-import {Handler} from 'express-serve-static-core';
-import pkg from 'loglevel';
-
-const {getLogger} = pkg;
-import {Logger} from 'loglevel';
+import type {RequestHandler} from 'express';
+import loglevel, {Logger} from 'loglevel';
 import sharp from 'sharp';
-import {v4 as uuidv4} from 'uuid';
 import mime from 'mime';
-
-const log = getLogger('ghost-cloudflare-r2');
-setLogLevel(log, 'GHOST_STORAGE_ADAPTER_R2_LOG_LEVEL');
-
+import path from 'path';
+import {randomUUID} from 'crypto';
+import {createReadStream, promises as fsp} from 'fs';
+import {Readable} from 'stream';
 import {
   S3Client,
   PutObjectCommand,
   HeadObjectCommand,
   GetObjectCommand,
+  DeleteObjectCommand,
+  CreateMultipartUploadCommand,
+  UploadPartCommand,
+  CompleteMultipartUploadCommand,
+  AbortMultipartUploadCommand,
 } from '@aws-sdk/client-s3';
-import path from 'path';
-import {readFile} from 'fs';
 
-export interface FileInfo extends StorageBase.Image {
+const log = loglevel.getLogger('ghost-cloudflare-r2');
+setLogLevel(log, 'GHOST_STORAGE_ADAPTER_R2_LOG_LEVEL');
+
+/**
+ * File object Ghost hands to `save()`. Uploads come from multer, so they carry
+ * the multer fields; imports and internal callers may only set `name` and `path`.
+ */
+export interface FileInfo extends StorageBase.StorageFile {
   originalname?: string;
   targetDir?: string;
   newPath?: string;
@@ -32,56 +38,23 @@ export interface FileInfo extends StorageBase.Image {
   filename?: string;
   size?: number;
   ext?: string;
-  // type is undefined when being imported
-  // type?: string;
 }
 
-function stripLeadingSlash(s: string): string {
-  return s.indexOf('/') === 0 ? s.substring(1) : s;
+/** The subset of S3Client the adapter uses. Lets tests inject a fake. */
+export interface S3ClientLike {
+  send(command: unknown): Promise<unknown>;
 }
 
-function stripEndingSlash(s: string): string {
-  return s.indexOf('/') === s.length - 1 ? s.substring(0, s.length - 1) : s;
-}
-
-function readFileAsync(filePath: string): Promise<Buffer> {
-  return new Promise((resolve, reject) =>
-    readFile(filePath, (err, data) => (err ? reject(err) : resolve(data)))
-  );
-}
-
-function setLogLevel(logger: Logger, envVariable: string) {
-  switch (process.env[envVariable] || '') {
-    case 'trace':
-      logger.setLevel('trace');
-      break;
-    case 'debug':
-      logger.setLevel('debug');
-      break;
-    case 'info':
-      logger.setLevel('info');
-      break;
-    case 'warn':
-      logger.setLevel('warn');
-      break;
-    case 'error':
-      logger.setLevel('error');
-      break;
-    default:
-      logger.setLevel('info');
-  }
-}
-
-enum StorageType {
+export enum StorageType {
   Images = 0,
   Media = 1,
   Files = 2,
 }
 
-interface Config {
-  storage_type_images?: boolean;
-  storage_type_media?: boolean;
-  storage_type_files?: boolean;
+export interface Config {
+  storage_type_images?: boolean | string;
+  storage_type_media?: boolean | string;
+  storage_type_files?: boolean | string;
   GHOST_STORAGE_ADAPTER_R2_DOMAIN?: string;
   GHOST_STORAGE_ADAPTER_R2_BUCKET?: string;
   GHOST_STORAGE_ADAPTER_R2_ENDPOINT?: string;
@@ -91,579 +64,785 @@ interface Config {
   GHOST_STORAGE_ADAPTER_R2_MEDIA_URL_PREFIX?: string;
   GHOST_STORAGE_ADAPTER_R2_FILES_URL_PREFIX?: string;
   GHOST_STORAGE_ADAPTER_R2_CONTENT_PREFIX?: string;
-  GHOST_STORAGE_ADAPTER_R2_RESPONSIVE_IMAGES?: boolean;
-  GHOST_STORAGE_ADAPTER_R2_RESIZE_WIDTHS?: string;
-  GHOST_STORAGE_ADAPTER_R2_UUID_NAME?: boolean;
-  GHOST_STORAGE_ADAPTER_R2_RESIZE_JPEG_QUALITY?: number;
-  GHOST_STORAGE_ADAPTER_R2_SAVE_ORIGINAL?: boolean;
-  GHOST_STORAGE_ADAPTER_R2_GHOST_RESIZE?: boolean;
-  GHOST_STORAGE_ADAPTER_R2_SAVE_ORIG_NAME_METADATA?: boolean;
+  GHOST_STORAGE_ADAPTER_R2_RESPONSIVE_IMAGES?: boolean | string;
+  GHOST_STORAGE_ADAPTER_R2_RESIZE_WIDTHS?: string | number[];
+  GHOST_STORAGE_ADAPTER_R2_UUID_NAME?: boolean | string;
+  GHOST_STORAGE_ADAPTER_R2_RESIZE_JPEG_QUALITY?: number | string;
+  GHOST_STORAGE_ADAPTER_R2_SAVE_ORIGINAL?: boolean | string;
+  GHOST_STORAGE_ADAPTER_R2_GHOST_RESIZE?: boolean | string;
+  GHOST_STORAGE_ADAPTER_R2_SAVE_ORIG_NAME_METADATA?: boolean | string;
+  GHOST_STORAGE_ADAPTER_R2_FORCE_PATH_STYLE?: boolean | string;
+  /** Test seams: never set from Ghost config. */
+  s3Client?: S3ClientLike;
+  multipartThresholdBytes?: number;
+  multipartPartSizeBytes?: number;
 }
 
-function getBooleanFromEnv(envName: string): boolean | undefined {
-  let result: boolean | undefined;
-  if (process.env[envName] && process.env[envName] === 'true') {
-    result = true;
-  } else if (process.env[envName] && process.env[envName] === 'false') {
-    result = false;
-  } else if (process.env[envName]) {
-    throw new Error(
-      `Environment variable ${envName} contains invalid value ${process.env[envName]}`
-    );
+interface ResolvedConfig {
+  domain: string;
+  bucket: string;
+  endpoint: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  storageType: StorageType;
+  urlPrefix: string;
+  contentPrefix: string;
+  responsiveImages: boolean;
+  resizeWidths: number[];
+  uuidName: boolean;
+  jpegQuality: number;
+  saveOriginal: boolean;
+  ghostResize: boolean;
+  saveOrigNameMetadata: boolean;
+  forcePathStyle: boolean;
+}
+
+const CACHE_CONTROL = `public, max-age=${30 * 24 * 60 * 60}`;
+// Media and files at or above this size are sent as a multipart upload, so no
+// request body is a one-shot stream the SDK could not replay on retry.
+const MULTIPART_THRESHOLD_BYTES = 32 * 1024 * 1024;
+// R2 requires every part but the last to be at least 5 MiB.
+const MULTIPART_PART_SIZE_BYTES = 16 * 1024 * 1024;
+
+// Ghost's on-demand resizing can convert formats; the converted bytes are
+// stored under the original extension with a /format/<fmt>/ path segment.
+const FORMAT_CONTENT_TYPES: Record<string, string> = {
+  avif: 'image/avif',
+  webp: 'image/webp',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+};
+const DEFAULT_RESIZE_WIDTHS = '300,600,1000,1600,400,750,960,1140,1200';
+
+// Formats sharp can resize. Anything else (svg, ico, ...) is copied unchanged
+// into each size directory so srcset URLs still resolve.
+const RESIZABLE_EXTENSIONS = new Set([
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.avif',
+  '.gif',
+  '.tif',
+  '.tiff',
+]);
+
+function setLogLevel(logger: Logger, envVariable: string) {
+  const level = process.env[envVariable] || '';
+  if (['trace', 'debug', 'info', 'warn', 'error', 'silent'].includes(level)) {
+    logger.setLevel(level as loglevel.LogLevelDesc);
+  } else {
+    logger.setLevel('info');
   }
-
-  return result;
 }
 
-function mergeConfigWithEnv(config: Config): Config {
-  config.GHOST_STORAGE_ADAPTER_R2_DOMAIN =
-    process.env.GHOST_STORAGE_ADAPTER_R2_DOMAIN ||
-    config.GHOST_STORAGE_ADAPTER_R2_DOMAIN;
+function trimSlashes(value = ''): string {
+  return value.replace(/^\/+|\/+$/g, '');
+}
 
-  config.GHOST_STORAGE_ADAPTER_R2_BUCKET =
-    process.env.GHOST_STORAGE_ADAPTER_R2_BUCKET ||
-    config.GHOST_STORAGE_ADAPTER_R2_BUCKET;
+function parseBoolean(
+  name: string,
+  value: boolean | string | undefined
+): boolean | undefined {
+  if (value === undefined || value === null || value === '') {
+    return undefined;
+  }
+  if (typeof value === 'boolean') {
+    return value;
+  }
+  if (value === 'true') {
+    return true;
+  }
+  if (value === 'false') {
+    return false;
+  }
+  throw new Error(
+    `Environment/config variable ${name} contains invalid value ${value}. Allowed values: true, false`
+  );
+}
 
-  config.GHOST_STORAGE_ADAPTER_R2_ENDPOINT =
-    process.env.GHOST_STORAGE_ADAPTER_R2_ENDPOINT ||
-    config.GHOST_STORAGE_ADAPTER_R2_ENDPOINT;
+/**
+ * Environment variables take precedence over the Ghost JSON config, which takes
+ * precedence over the default. Unlike earlier versions, an explicit `false` in
+ * either place is respected.
+ */
+function pick<K extends keyof Config>(config: Config, key: K): Config[K] {
+  const fromEnv = process.env[key as string];
+  if (fromEnv !== undefined && fromEnv !== '') {
+    return fromEnv as Config[K];
+  }
+  return config[key];
+}
 
-  config.GHOST_STORAGE_ADAPTER_R2_ACCESS_KEY_ID =
-    process.env.GHOST_STORAGE_ADAPTER_R2_ACCESS_KEY_ID ||
-    config.GHOST_STORAGE_ADAPTER_R2_ACCESS_KEY_ID;
+function boolSetting(
+  config: Config,
+  key: keyof Config,
+  defaultValue: boolean
+): boolean {
+  return (
+    parseBoolean(key, pick(config, key) as boolean | string | undefined) ??
+    defaultValue
+  );
+}
 
-  config.GHOST_STORAGE_ADAPTER_R2_SECRET_ACCESS_KEY =
-    process.env.GHOST_STORAGE_ADAPTER_R2_SECRET_ACCESS_KEY ||
-    config.GHOST_STORAGE_ADAPTER_R2_SECRET_ACCESS_KEY;
+function requireSetting(config: Config, key: keyof Config): string {
+  const value = pick(config, key);
+  if (!value || typeof value !== 'string') {
+    throw new Error(`Environment/config variable "${key}" has not been set`);
+  }
+  return value;
+}
 
-  config.GHOST_STORAGE_ADAPTER_R2_CONTENT_PREFIX =
-    process.env.GHOST_STORAGE_ADAPTER_R2_CONTENT_PREFIX ||
-    config.GHOST_STORAGE_ADAPTER_R2_CONTENT_PREFIX ||
-    '';
+function parseWidths(value: string | number[]): number[] {
+  const widths = (Array.isArray(value) ? value : String(value).split(','))
+    .map(w => parseInt(String(w).trim(), 10))
+    .filter(w => Number.isInteger(w) && w > 0);
+  return [...new Set(widths)];
+}
 
-  config.GHOST_STORAGE_ADAPTER_R2_IMAGES_URL_PREFIX =
-    process.env.GHOST_STORAGE_ADAPTER_R2_IMAGES_URL_PREFIX ||
-    config.GHOST_STORAGE_ADAPTER_R2_IMAGES_URL_PREFIX ||
+export function resolveConfig(config: Config = {}): ResolvedConfig {
+  let storageType = StorageType.Images;
+  let urlPrefix: string =
+    (pick(config, 'GHOST_STORAGE_ADAPTER_R2_IMAGES_URL_PREFIX') as string) ||
     '/content/images/';
-  config.GHOST_STORAGE_ADAPTER_R2_MEDIA_URL_PREFIX =
-    process.env.GHOST_STORAGE_ADAPTER_R2_MEDIA_URL_PREFIX ||
-    config.GHOST_STORAGE_ADAPTER_R2_MEDIA_URL_PREFIX ||
-    '/content/media/';
-  config.GHOST_STORAGE_ADAPTER_R2_FILES_URL_PREFIX =
-    process.env.GHOST_STORAGE_ADAPTER_R2_FILES_URL_PREFIX ||
-    config.GHOST_STORAGE_ADAPTER_R2_FILES_URL_PREFIX ||
-    '/content/files/';
 
-  const responsiveImages: boolean | undefined = getBooleanFromEnv(
-    'GHOST_STORAGE_ADAPTER_R2_RESPONSIVE_IMAGES'
+  if (parseBoolean('storage_type_media', config.storage_type_media)) {
+    storageType = StorageType.Media;
+    urlPrefix =
+      (pick(config, 'GHOST_STORAGE_ADAPTER_R2_MEDIA_URL_PREFIX') as string) ||
+      '/content/media/';
+  } else if (parseBoolean('storage_type_files', config.storage_type_files)) {
+    storageType = StorageType.Files;
+    urlPrefix =
+      (pick(config, 'GHOST_STORAGE_ADAPTER_R2_FILES_URL_PREFIX') as string) ||
+      '/content/files/';
+  }
+
+  const jpegQuality = parseInt(
+    String(pick(config, 'GHOST_STORAGE_ADAPTER_R2_RESIZE_JPEG_QUALITY') ?? 80),
+    10
   );
-  config.GHOST_STORAGE_ADAPTER_R2_RESPONSIVE_IMAGES =
-    responsiveImages ||
-    config.GHOST_STORAGE_ADAPTER_R2_RESPONSIVE_IMAGES ||
-    false;
-
-  config.GHOST_STORAGE_ADAPTER_R2_RESIZE_WIDTHS =
-    process.env.GHOST_STORAGE_ADAPTER_R2_RESIZE_WIDTHS ||
-    config.GHOST_STORAGE_ADAPTER_R2_RESIZE_WIDTHS ||
-    '300,600,1000,1600,400,750,960,1140,1200';
-
-  const uuidName: boolean | undefined = getBooleanFromEnv(
-    'GHOST_STORAGE_ADAPTER_R2_UUID_NAME'
-  );
-  config.GHOST_STORAGE_ADAPTER_R2_UUID_NAME =
-    uuidName ?? (config.GHOST_STORAGE_ADAPTER_R2_UUID_NAME || false);
-
-  let jpegQuality: number | undefined;
-  if (process.env.GHOST_STORAGE_ADAPTER_R2_RESIZE_JPEG_QUALITY) {
-    jpegQuality = parseInt(
-      process.env.GHOST_STORAGE_ADAPTER_R2_RESIZE_JPEG_QUALITY
+  if (!Number.isInteger(jpegQuality) || jpegQuality < 1 || jpegQuality > 100) {
+    throw new Error(
+      'Environment/config variable "GHOST_STORAGE_ADAPTER_R2_RESIZE_JPEG_QUALITY" must be an integer between 1 and 100'
     );
   }
-  config.GHOST_STORAGE_ADAPTER_R2_RESIZE_JPEG_QUALITY =
-    jpegQuality || config.GHOST_STORAGE_ADAPTER_R2_RESIZE_JPEG_QUALITY || 80;
 
-  const saveOriginal: boolean | undefined = getBooleanFromEnv(
-    'GHOST_STORAGE_ADAPTER_R2_SAVE_ORIGINAL'
-  );
-  config.GHOST_STORAGE_ADAPTER_R2_SAVE_ORIGINAL =
-    saveOriginal ?? (config.GHOST_STORAGE_ADAPTER_R2_SAVE_ORIGINAL || true);
-
-  const ghostResize: boolean | undefined = getBooleanFromEnv(
-    'GHOST_STORAGE_ADAPTER_R2_GHOST_RESIZE'
-  );
-  config.GHOST_STORAGE_ADAPTER_R2_GHOST_RESIZE =
-    ghostResize ?? (config.GHOST_STORAGE_ADAPTER_R2_GHOST_RESIZE || true);
-
-  const saveNameMetadata: boolean | undefined = getBooleanFromEnv(
-    'GHOST_STORAGE_ADAPTER_R2_SAVE_ORIG_NAME_METADATA'
-  );
-  config.GHOST_STORAGE_ADAPTER_R2_SAVE_ORIG_NAME_METADATA =
-    saveNameMetadata || false;
-
-  config.GHOST_STORAGE_ADAPTER_R2_SAVE_ORIG_NAME_METADATA =
-    saveNameMetadata ??
-    (config.GHOST_STORAGE_ADAPTER_R2_SAVE_ORIG_NAME_METADATA || false);
-
-  return config;
+  return {
+    domain: requireSetting(config, 'GHOST_STORAGE_ADAPTER_R2_DOMAIN').replace(
+      /\/+$/,
+      ''
+    ),
+    bucket: requireSetting(config, 'GHOST_STORAGE_ADAPTER_R2_BUCKET'),
+    endpoint: requireSetting(config, 'GHOST_STORAGE_ADAPTER_R2_ENDPOINT'),
+    accessKeyId: requireSetting(
+      config,
+      'GHOST_STORAGE_ADAPTER_R2_ACCESS_KEY_ID'
+    ),
+    secretAccessKey: requireSetting(
+      config,
+      'GHOST_STORAGE_ADAPTER_R2_SECRET_ACCESS_KEY'
+    ),
+    storageType,
+    urlPrefix,
+    contentPrefix: trimSlashes(
+      (pick(config, 'GHOST_STORAGE_ADAPTER_R2_CONTENT_PREFIX') as string) || ''
+    ),
+    responsiveImages: boolSetting(
+      config,
+      'GHOST_STORAGE_ADAPTER_R2_RESPONSIVE_IMAGES',
+      false
+    ),
+    resizeWidths: parseWidths(
+      pick(config, 'GHOST_STORAGE_ADAPTER_R2_RESIZE_WIDTHS') ||
+        DEFAULT_RESIZE_WIDTHS
+    ),
+    uuidName: boolSetting(config, 'GHOST_STORAGE_ADAPTER_R2_UUID_NAME', false),
+    jpegQuality,
+    saveOriginal: boolSetting(
+      config,
+      'GHOST_STORAGE_ADAPTER_R2_SAVE_ORIGINAL',
+      true
+    ),
+    ghostResize: boolSetting(
+      config,
+      'GHOST_STORAGE_ADAPTER_R2_GHOST_RESIZE',
+      true
+    ),
+    saveOrigNameMetadata: boolSetting(
+      config,
+      'GHOST_STORAGE_ADAPTER_R2_SAVE_ORIG_NAME_METADATA',
+      false
+    ),
+    forcePathStyle: boolSetting(
+      config,
+      'GHOST_STORAGE_ADAPTER_R2_FORCE_PATH_STYLE',
+      false
+    ),
+  };
 }
 
-function checkConfig(config: Config) {
-  if (!config.GHOST_STORAGE_ADAPTER_R2_DOMAIN) {
-    throw new Error(
-      'Environment/config variable "GHOST_STORAGE_ADAPTER_R2_DOMAIN" has not been set'
-    );
-  }
-  if (!config.GHOST_STORAGE_ADAPTER_R2_BUCKET) {
-    throw new Error(
-      'Environment/config variable "GHOST_STORAGE_ADAPTER_R2_BUCKET" has not been set'
-    );
-  }
-  if (!config.GHOST_STORAGE_ADAPTER_R2_ENDPOINT) {
-    throw new Error(
-      'Environment/config variable "GHOST_STORAGE_ADAPTER_R2_ENDPOINT" has not been set'
-    );
-  }
-  if (!config.GHOST_STORAGE_ADAPTER_R2_ACCESS_KEY_ID) {
-    throw new Error(
-      'Environment/config variable "GHOST_STORAGE_ADAPTER_R2_ACCESS_KEY_ID" has not been set'
-    );
-  }
-  if (!config.GHOST_STORAGE_ADAPTER_R2_SECRET_ACCESS_KEY) {
-    throw new Error(
-      'Environment/config variable "GHOST_STORAGE_ADAPTER_R2_SECRET_ACCESS_KEY" has not been set'
-    );
-  }
+function isNotFound(error: unknown): boolean {
+  const err = error as {name?: string; $metadata?: {httpStatusCode?: number}};
+  return (
+    err?.name === 'NotFound' ||
+    err?.name === 'NoSuchKey' ||
+    err?.$metadata?.httpStatusCode === 404
+  );
+}
+
+// S3 metadata travels as HTTP headers, which only carry printable ASCII.
+function toMetadataValue(value: string): string {
+  return /^[\x20-\x7E]*$/.test(value) ? value : encodeURIComponent(value);
 }
 
 export default class CloudflareR2Adapter extends StorageBase {
-  private S3: S3Client;
-  private bucket: string;
-  private pathPrefix: string;
-  private domain: string;
-  private storageType: StorageType = StorageType.Images;
-  private imagesUrlPrefix: string;
-  private mediaUrlPrefix: string;
-  private filesUrlPrefix: string;
-  private responsiveImages: boolean;
-  private resizeWidths: number[];
-  public saveRaw: unknown = undefined;
-  private uuidName: boolean;
-  private saveOriginal: boolean;
-  private jpegQuality: number | undefined;
-  private ghostResize: boolean;
-  private contentPrefix: string;
-  private saveOrigNameMetadata: boolean;
+  public readonly staticFileURLPrefix: string;
+  public readonly storageType: StorageType;
+
+  private readonly S3: S3ClientLike;
+  private readonly bucket: string;
+  private readonly domain: string;
+  private readonly contentPrefix: string;
+  private readonly keyPrefix: string;
+  private readonly responsiveImages: boolean;
+  private readonly resizeWidths: number[];
+  private readonly uuidName: boolean;
+  private readonly saveOriginal: boolean;
+  private readonly jpegQuality: number;
+  private readonly ghostResize: boolean;
+  private readonly saveOrigNameMetadata: boolean;
+  private readonly multipartThresholdBytes: number;
+  private readonly multipartPartSizeBytes: number;
+
+  /**
+   * Called by Ghost's adapter manager at boot (Ghost 6+) so a misconfiguration
+   * fails at startup instead of on the first upload.
+   */
+  static validate(config: Config = {}): void {
+    resolveConfig(config);
+  }
 
   constructor(config: Config = {}) {
-    log.debug('Initialising ghost-cloudflare-r2 storage adapter');
     super();
-    mergeConfigWithEnv(config);
-    checkConfig(config);
+    const resolved = resolveConfig(config);
 
-    this.bucket = <string>config.GHOST_STORAGE_ADAPTER_R2_BUCKET;
-    this.domain = <string>config.GHOST_STORAGE_ADAPTER_R2_DOMAIN;
-    this.imagesUrlPrefix = <string>(
-      config.GHOST_STORAGE_ADAPTER_R2_IMAGES_URL_PREFIX
-    );
-    this.mediaUrlPrefix = <string>(
-      config.GHOST_STORAGE_ADAPTER_R2_MEDIA_URL_PREFIX
-    );
-    this.filesUrlPrefix = <string>(
-      config.GHOST_STORAGE_ADAPTER_R2_FILES_URL_PREFIX
-    );
-    this.responsiveImages = <boolean>(
-      config.GHOST_STORAGE_ADAPTER_R2_RESPONSIVE_IMAGES
-    );
+    this.storageType = resolved.storageType;
+    this.bucket = resolved.bucket;
+    this.domain = resolved.domain;
+    this.contentPrefix = resolved.contentPrefix;
+    this.storagePath = trimSlashes(resolved.urlPrefix);
+    this.staticFileURLPrefix = this.storagePath;
+    this.keyPrefix = [this.contentPrefix, this.storagePath]
+      .filter(Boolean)
+      .join('/');
+    this.responsiveImages = resolved.responsiveImages;
+    this.resizeWidths = resolved.resizeWidths;
+    this.uuidName = resolved.uuidName;
+    this.saveOriginal = resolved.saveOriginal;
+    this.jpegQuality = resolved.jpegQuality;
+    this.ghostResize = resolved.ghostResize;
+    this.saveOrigNameMetadata = resolved.saveOrigNameMetadata;
+    this.multipartThresholdBytes =
+      config.multipartThresholdBytes ?? MULTIPART_THRESHOLD_BYTES;
+    this.multipartPartSizeBytes =
+      config.multipartPartSizeBytes ?? MULTIPART_PART_SIZE_BYTES;
 
-    this.resizeWidths = (<string>config.GHOST_STORAGE_ADAPTER_R2_RESIZE_WIDTHS)
-      .split(',')
-      .map(w => parseInt(w));
-
-    if (config.GHOST_STORAGE_ADAPTER_R2_RESPONSIVE_IMAGES === true) {
-      // Ghost checks if a 'saveRaw' function exists on the storage adapter,
-      // if it exists, the theme will generate srcset attribute in the HTML.
-      this.saveRaw = function () {};
+    if (this.storageType === StorageType.Images && !this.responsiveImages) {
+      // Ghost treats a `saveRaw` function on the images storage as "this storage
+      // can serve /size/wN/ images" and then emits srcset URLs for CDN images.
+      // Without pre-generated sizes those URLs would 404, so hide saveRaw.
+      // Ghost then keeps oEmbed/bookmark thumbnails on the provider's URL.
+      Object.defineProperty(this, 'saveRaw', {value: undefined});
     }
 
-    if (config.storage_type_images === true) {
-      this.storageType = StorageType.Images;
-      this.pathPrefix = <string>(
-        config.GHOST_STORAGE_ADAPTER_R2_IMAGES_URL_PREFIX
-      );
-    } else if (config.storage_type_media === true) {
-      this.storageType = StorageType.Media;
-      this.pathPrefix = <string>(
-        config.GHOST_STORAGE_ADAPTER_R2_MEDIA_URL_PREFIX
-      );
-    } else if (config.storage_type_files === true) {
-      this.storageType = StorageType.Files;
-      this.pathPrefix = <string>(
-        config.GHOST_STORAGE_ADAPTER_R2_FILES_URL_PREFIX
-      );
-    } else {
-      this.storageType = StorageType.Images;
-      this.pathPrefix = this.imagesUrlPrefix;
-    }
-    this.contentPrefix = config.GHOST_STORAGE_ADAPTER_R2_CONTENT_PREFIX || '';
-    this.pathPrefix = this.contentPrefix + this.pathPrefix;
-
-    this.uuidName = <boolean>config.GHOST_STORAGE_ADAPTER_R2_UUID_NAME;
-    this.saveOriginal = <boolean>config.GHOST_STORAGE_ADAPTER_R2_SAVE_ORIGINAL;
-    this.ghostResize = <boolean>config.GHOST_STORAGE_ADAPTER_R2_GHOST_RESIZE;
-    this.saveOrigNameMetadata = <boolean>(
-      config.GHOST_STORAGE_ADAPTER_R2_SAVE_ORIG_NAME_METADATA
-    );
+    this.S3 =
+      config.s3Client ||
+      new S3Client({
+        region: 'auto',
+        endpoint: resolved.endpoint,
+        forcePathStyle: resolved.forcePathStyle,
+        credentials: {
+          accessKeyId: resolved.accessKeyId,
+          secretAccessKey: resolved.secretAccessKey,
+        },
+        // AWS SDK >= 3.729 sends CRC checksums by default, which R2 does not
+        // fully support for streamed uploads. Only send them when required.
+        requestChecksumCalculation: 'WHEN_REQUIRED',
+        responseChecksumValidation: 'WHEN_REQUIRED',
+      });
 
     log.info(
       'Cloudflare R2 Storage Adapter: handling',
       StorageType[this.storageType],
       'at',
-      this.pathPrefix
+      `${this.domain}/${this.keyPrefix}`
     );
-
-    this.S3 = new S3Client({
-      region: 'auto',
-      endpoint: <string>config.GHOST_STORAGE_ADAPTER_R2_ENDPOINT,
-      credentials: {
-        accessKeyId: <string>config.GHOST_STORAGE_ADAPTER_R2_ACCESS_KEY_ID,
-        secretAccessKey: <string>(
-          config.GHOST_STORAGE_ADAPTER_R2_SECRET_ACCESS_KEY
-        ),
-      },
-    });
-    log.debug('Initialisation done');
   }
 
-  urlToPath(url: string) {
-    return url.replace(this.domain, '');
-  }
+  /**
+   * Turns anything Ghost passes as a location into a path relative to this
+   * storage (e.g. `2024/05/photo.jpg`). Accepts:
+   * - full URLs on the CDN domain or the Ghost site
+   * - `/content/images/...` style site paths, with or without the content prefix
+   * - absolute filesystem paths Ghost's importer builds (`/var/lib/ghost/content/images/...`)
+   * - already-relative paths
+   */
+  toRelativePath(input: string): string {
+    let p = String(input ?? '')
+      .replace(/\\/g, '/')
+      .trim();
 
-  delete(fileName: string, targetDir?: string): Promise<boolean> {
-    log.debug('delete():', 'filename:', fileName, 'targetDir:', targetDir);
-    log.error('Cloudflare R2 Storage Adapter: delete() is not implemented');
-    return Promise.resolve(false);
-  }
-
-  exists(fileName: string, targetDir?: string): Promise<boolean> {
-    log.info('exists():', 'fileName:', fileName, 'targetDir:', targetDir);
-
-    let targetPath: string;
-
-    if (targetDir === undefined) {
-      targetPath = fileName;
-    } else {
-      targetPath = path.join(targetDir, fileName);
+    if (p === this.domain || p.startsWith(`${this.domain}/`)) {
+      p = p.slice(this.domain.length);
+    } else if (/^https?:\/\//i.test(p)) {
+      p = new URL(p).pathname;
     }
 
-    return new Promise((resolve, reject) => {
-      this.S3.send(
+    // Request URLs (e.g. handle-image-sizes passes req.url) may carry a query
+    // string or fragment. They are never part of an object key.
+    p = p.replace(/[?#].*$/, '').replace(/^\/+/, '');
+
+    // Strip the content prefix only together with the storage path, so a prefix
+    // that matches the start of the storage path (e.g. "content") is not
+    // removed from a plain "/content/images/..." path.
+    if (p === this.keyPrefix) {
+      p = '';
+    } else if (p.startsWith(`${this.keyPrefix}/`)) {
+      p = p.slice(this.keyPrefix.length + 1);
+    } else if (p === this.storagePath) {
+      p = '';
+    } else if (p.startsWith(`${this.storagePath}/`)) {
+      p = p.slice(this.storagePath.length + 1);
+    } else {
+      const marker = `/${this.storagePath}/`;
+      const idx = p.lastIndexOf(marker);
+      if (idx !== -1) {
+        p = p.slice(idx + marker.length);
+      } else if (p.endsWith(`/${this.storagePath}`)) {
+        p = '';
+      }
+    }
+
+    const normalized = path.posix.normalize(p || '.').replace(/\/+$/, '');
+    if (normalized === '..' || normalized.startsWith('../')) {
+      throw new Error(`Invalid storage path: ${input}`);
+    }
+    return normalized === '.' ? '' : normalized;
+  }
+
+  private buildKey(relativePath: string): string {
+    if (!relativePath) {
+      throw new Error('Cloudflare R2 Storage Adapter: empty storage path');
+    }
+    return this.keyPrefix ? `${this.keyPrefix}/${relativePath}` : relativePath;
+  }
+
+  private urlForKey(key: string): string {
+    return `${this.domain}/${key}`;
+  }
+
+  /**
+   * True for the `*_o.ext` copy of the unoptimised upload that Ghost saves
+   * after the resized version when `imageOptimization:resize` is on.
+   */
+  private isOriginalCopy(file: FileInfo): boolean {
+    return (
+      this.storageType === StorageType.Images &&
+      /_o\.[^./]+$/i.test(path.basename(file.name)) &&
+      !String(file.path).endsWith('_processed')
+    );
+  }
+
+  private contentTypeFor(file: FileInfo): string | undefined {
+    return (
+      file.type ||
+      file.mimetype ||
+      mime.getType(file.name) ||
+      mime.getType(file.path) ||
+      undefined
+    );
+  }
+
+  private metadataFor(file: FileInfo): Record<string, string> | undefined {
+    if (!this.saveOrigNameMetadata) {
+      return undefined;
+    }
+    const originalName = path.basename(file.originalname || file.name);
+    return {original_name: toMetadataValue(originalName)};
+  }
+
+  /**
+   * @returns the path relative to this storage, e.g. `2024/05/video.mp4`
+   */
+  urlToPath(url: string): string {
+    const relativePath = this.toRelativePath(url);
+    if (!relativePath) {
+      throw new Error(
+        `Cloudflare R2 Storage Adapter: "${url}" is not a file in this storage`
+      );
+    }
+    return relativePath;
+  }
+
+  async exists(fileName: string, targetDir?: string): Promise<boolean> {
+    const relativePath = this.toRelativePath(
+      targetDir ? path.posix.join(targetDir, fileName) : fileName
+    );
+    if (!relativePath) {
+      return false;
+    }
+    try {
+      await this.S3.send(
         new HeadObjectCommand({
           Bucket: this.bucket,
-          Key: stripLeadingSlash(targetPath),
+          Key: this.buildKey(relativePath),
         })
-      )
-        .then(
-          value => {
-            if (value.$metadata.httpStatusCode === 200) {
-              resolve(true);
-            } else {
-              resolve(false);
-            }
-          },
-          reason => {
-            resolve(false);
-          }
-        )
-        .catch(reason => {
-          log.debug(reason);
-          reject(reason);
-        });
-    });
+      );
+      return true;
+    } catch (error) {
+      if (isNotFound(error)) {
+        return false;
+      }
+      throw error;
+    }
   }
 
-  read(options?: StorageBase.ReadOptions): Promise<Buffer> {
-    log.debug('Cloudflare R2 Storage Adapter: read():', 'options:', options);
+  /**
+   * Ghost calls this for:
+   * - a new upload: no targetDir, stored under YYYY/MM
+   * - the `_o` original after a resized image: targetDir is the resized image's directory
+   * - a media thumbnail: targetDir is the video's directory
+   * - an import: targetDir is the directory from the export
+   *
+   * @returns the public URL of the stored file
+   */
+  async save(file: FileInfo, targetDir?: string): Promise<string> {
+    log.debug('save():', file.name, 'targetDir:', targetDir);
 
-    return new Promise((resolve, reject) => {
-      if (options === undefined) {
-        reject(
-          'Cloudflare R2 Storage Adapter: read(): argument "options" is undefined'
-        );
-        return;
+    const dir = targetDir
+      ? this.toRelativePath(targetDir)
+      : this.getTargetDir();
+    let name = path.basename(file.name);
+
+    // A fresh upload gets a UUID name. Follow-up saves (the `_o` original, media
+    // thumbnails, imports) pass a targetDir and must keep the name Ghost chose.
+    if (this.uuidName && !targetDir && this.storageType !== StorageType.Files) {
+      name = randomUUID() + path.extname(name);
+    }
+
+    // Ghost saves the `_o` copy with the resized image's directory as
+    // targetDir; a fresh upload that is merely named `*_o.ext` has none.
+    const originalCopy = Boolean(targetDir) && this.isOriginalCopy(file);
+    const skipUpload = originalCopy && this.ghostResize && !this.saveOriginal;
+
+    const uniquePath = skipUpload
+      ? path.posix.join(dir, name)
+      : await this.getUniqueFileName({...file, name}, dir);
+    const relativePath = this.toRelativePath(uniquePath);
+    const key = this.buildKey(relativePath);
+    const url = this.urlForKey(key);
+
+    if (skipUpload) {
+      // Ghost ignores the URL of the original copy; nothing is uploaded.
+      log.debug('save(): discarding original', file.name);
+      return url;
+    }
+
+    const contentType = this.contentTypeFor(file);
+    const metadata = this.metadataFor(file);
+
+    if (this.storageType === StorageType.Images) {
+      const buffer = await fsp.readFile(file.path);
+      await this.putObject(key, buffer, contentType, metadata);
+      if (this.responsiveImages && !originalCopy) {
+        await this.saveResizedImages(relativePath, buffer, contentType);
       }
-
-      if (options?.path === undefined) {
-        reject(
-          'Cloudflare R2 Storage Adapter: read(): argument "options.path" is undefined'
+    } else {
+      const {size} = await fsp.stat(file.path);
+      if (size >= this.multipartThresholdBytes) {
+        await this.uploadMultipart(key, file.path, contentType, metadata);
+      } else {
+        await this.putObject(
+          key,
+          await fsp.readFile(file.path),
+          contentType,
+          metadata
         );
-        return;
       }
+    }
 
-      const r2Path = stripLeadingSlash(
-        path.join(this.pathPrefix, options?.path)
+    log.info('Saved', key);
+    return url;
+  }
+
+  /**
+   * Stores a buffer at an exact path. Used by Ghost for bookmark/oEmbed
+   * thumbnails, the external media inliner and on-demand image sizes.
+   */
+  async saveRaw(buffer: Buffer, targetPath: string): Promise<string> {
+    const relativePath = this.toRelativePath(targetPath);
+    const key = this.buildKey(relativePath);
+    const format = /(?:^|\/)format\/([a-z0-9]+)\//i.exec(relativePath)?.[1];
+    const contentType =
+      (format && FORMAT_CONTENT_TYPES[format.toLowerCase()]) ||
+      mime.getType(relativePath) ||
+      undefined;
+    await this.putObject(key, buffer, contentType);
+    log.info('Saved', key);
+    return this.urlForKey(key);
+  }
+
+  /**
+   * Uploads a local file to an exact path, overwriting any existing object, and
+   * generates responsive sizes when enabled. Used by the bulk content importer.
+   */
+  async importFile(localPath: string, relativePath: string): Promise<string> {
+    const rel = this.toRelativePath(relativePath);
+    const file: FileInfo = {name: path.basename(rel), path: localPath};
+    const key = this.buildKey(rel);
+    const buffer = await fsp.readFile(localPath);
+    const contentType = this.contentTypeFor(file);
+    await this.putObject(key, buffer, contentType, this.metadataFor(file));
+    if (
+      this.storageType === StorageType.Images &&
+      this.responsiveImages &&
+      !this.isOriginalCopy(file) &&
+      !rel.startsWith('size/')
+    ) {
+      await this.saveResizedImages(rel, buffer, contentType);
+    }
+    log.info('Imported', key);
+    return this.urlForKey(key);
+  }
+
+  private async putObject(
+    key: string,
+    body: Buffer,
+    contentType?: string,
+    metadata?: Record<string, string>
+  ): Promise<void> {
+    await this.S3.send(
+      new PutObjectCommand({
+        Bucket: this.bucket,
+        Key: key,
+        Body: body,
+        ContentType: contentType,
+        CacheControl: CACHE_CONTROL,
+        Metadata: metadata,
+      })
+    );
+  }
+
+  private async *readParts(filePath: string): AsyncGenerator<Buffer> {
+    const partSize = this.multipartPartSizeBytes;
+    let pending = Buffer.alloc(0);
+    for await (const chunk of createReadStream(filePath, {
+      highWaterMark: Math.min(partSize, 1024 * 1024),
+    })) {
+      pending = Buffer.concat([pending, chunk as Buffer]);
+      while (pending.length >= partSize) {
+        yield pending.subarray(0, partSize);
+        pending = pending.subarray(partSize);
+      }
+    }
+    if (pending.length > 0) {
+      yield pending;
+    }
+  }
+
+  /**
+   * Uploads a large file in parts. Each part is a Buffer, so the SDK can retry
+   * a failed part; a failed upload is aborted so no parts are left behind.
+   */
+  private async uploadMultipart(
+    key: string,
+    filePath: string,
+    contentType?: string,
+    metadata?: Record<string, string>
+  ): Promise<void> {
+    const created = (await this.S3.send(
+      new CreateMultipartUploadCommand({
+        Bucket: this.bucket,
+        Key: key,
+        ContentType: contentType,
+        CacheControl: CACHE_CONTROL,
+        Metadata: metadata,
+      })
+    )) as {UploadId?: string};
+    const uploadId = created.UploadId;
+    if (!uploadId) {
+      throw new Error(`Could not start multipart upload for ${key}`);
+    }
+
+    try {
+      const parts: {ETag: string; PartNumber: number}[] = [];
+      let partNumber = 1;
+      for await (const body of this.readParts(filePath)) {
+        const result = (await this.S3.send(
+          new UploadPartCommand({
+            Bucket: this.bucket,
+            Key: key,
+            UploadId: uploadId,
+            PartNumber: partNumber,
+            Body: body,
+          })
+        )) as {ETag?: string};
+        if (!result.ETag) {
+          throw new Error(`Upload of part ${partNumber} of ${key} failed`);
+        }
+        parts.push({ETag: result.ETag, PartNumber: partNumber});
+        partNumber += 1;
+      }
+      await this.S3.send(
+        new CompleteMultipartUploadCommand({
+          Bucket: this.bucket,
+          Key: key,
+          UploadId: uploadId,
+          MultipartUpload: {Parts: parts},
+        })
       );
+    } catch (error) {
+      try {
+        await this.S3.send(
+          new AbortMultipartUploadCommand({
+            Bucket: this.bucket,
+            Key: key,
+            UploadId: uploadId,
+          })
+        );
+      } catch (abortError) {
+        log.error('Could not abort multipart upload', key, abortError);
+      }
+      throw error;
+    }
+  }
 
-      this.S3.send(
+  /**
+   * Writes `size/w{width}/<relativePath>` for every configured width, the
+   * layout Ghost uses for `srcset` and the `img_url size=` theme helper.
+   */
+  async saveResizedImages(
+    relativePath: string,
+    buffer: Buffer,
+    contentType?: string
+  ): Promise<void> {
+    const ext = path.extname(relativePath).toLowerCase();
+    const resizable = RESIZABLE_EXTENSIONS.has(ext);
+
+    await Promise.all(
+      this.resizeWidths.map(async width => {
+        let output = buffer;
+        if (resizable) {
+          let image = sharp(buffer, {animated: ext === '.gif'})
+            .rotate()
+            .resize({width, withoutEnlargement: true});
+          if (ext === '.jpg' || ext === '.jpeg') {
+            image = image.jpeg({quality: this.jpegQuality});
+          }
+          output = await image.toBuffer();
+        }
+        const key = this.buildKey(`size/w${width}/${relativePath}`);
+        await this.putObject(key, output, contentType);
+        log.debug('Saved', key);
+      })
+    );
+  }
+
+  private async getObjectBody(options?: StorageBase.ReadOptions) {
+    if (!options?.path) {
+      throw new Error(
+        'Cloudflare R2 Storage Adapter: read() requires options.path'
+      );
+    }
+    const relativePath = this.toRelativePath(options.path);
+    try {
+      const response = (await this.S3.send(
         new GetObjectCommand({
           Bucket: this.bucket,
-          Key: r2Path,
+          Key: this.buildKey(relativePath),
         })
-      )
-        .then(
-          value => {
-            value.Body?.transformToByteArray()
-              .then(
-                (value: Uint8Array) => {
-                  resolve(Buffer.from(value));
-                },
-                (reason: unknown) => {
-                  reject(reason);
-                }
-              )
-              .catch((err: unknown) => {
-                reject(err);
-              });
-          },
-          reason => {
-            reject(reason);
-          }
-        )
-        .catch(err => {
-          reject(err);
-        });
-    });
-  }
-
-  saveResizedImages(
-    fileInfo: FileInfo,
-    fileBuffer: Buffer,
-    originalUuid: string | null,
-    isImport: boolean
-  ): Promise<boolean> {
-    log.info(
-      'Cloudflare R2 Storage Adapter: saveResizedImages(): fileInfo:',
-      fileInfo
-    );
-
-    return new Promise((resolve, reject) => {
-      Promise.all(
-        this.resizeWidths.map(width => {
-          let directory = this.getTargetDir(
-            `${stripEndingSlash(this.pathPrefix)}/size/w${width}`
-          );
-
-          if (isImport) {
-            // transform /content/images/2022/12/image.jpg
-            // Into /content_prefix/content/images/size/w_x/2022/12
-            if (fileInfo.newPath === undefined) {
-              reject(`Could not determine newPath for image ${fileInfo.path}`);
-              return;
-            }
-
-            const oldDir = stripLeadingSlash(fileInfo.newPath)
-              .split('/')
-              .slice(0, -1);
-            if (oldDir === undefined) {
-              reject(`Could not determine newPath for image ${fileInfo.path}`);
-              return;
-            }
-            // WARNING: assume old path structure was in the format /content/images/size/wX/image.jpg
-            directory = `${this.contentPrefix}/${oldDir[0]}/${oldDir[1]}/size/w${width}/${oldDir[2]}/${oldDir[3]}`;
-          }
-
-          return Promise.all([
-            this.getUniqueFileName(fileInfo, directory, originalUuid),
-            this.jpegQuality && fileInfo.type === 'image/jpeg'
-              ? sharp(fileBuffer)
-                  .resize({width: width})
-                  .jpeg({quality: this.jpegQuality})
-                  .toBuffer()
-              : sharp(fileBuffer).resize({width: width}).toBuffer(),
-          ])
-            .then(([filePathR2, resizedBuffer]) => {
-              log.debug(
-                'Cloudflare R2 Storage Adapter: saveResizedImages(): saving',
-                filePathR2
-              );
-
-              return this.S3.send(
-                new PutObjectCommand({
-                  Bucket: this.bucket,
-                  Body: resizedBuffer,
-                  ContentType: fileInfo.type,
-                  CacheControl: `max-age=${30 * 24 * 60 * 60}`,
-                  Key: stripLeadingSlash(filePathR2),
-                })
-              ).then(() => {
-                log.info('Saved', filePathR2);
-              });
-            })
-            .catch(reason => {
-              reject(reason);
-            });
-        })
-      )
-        .then(() => {
-          log.debug('Finished saving resized images for', fileInfo.name);
-          resolve(true);
-        })
-        .catch(reason => {
-          reject(reason);
-        });
-    });
-  }
-
-  getUniqueFileName(
-    fileInfo: FileInfo,
-    targetDir: string,
-    uuid?: string | null
-  ): string {
-    if (this.storageType === StorageType.Files) {
-      return super.getUniqueFileName(fileInfo, targetDir);
-    }
-
-    if (uuid) {
-      return path.join(targetDir, uuid + fileInfo.ext);
-    } else {
-      return super.getUniqueFileName(fileInfo, targetDir);
-    }
-  }
-
-  isOriginalImage(fileInfo: FileInfo): boolean {
-    return !fileInfo.path.endsWith('_processed');
-  }
-
-  save(
-    fileInfo: FileInfo,
-    targetDir?: string,
-    forceUuid?: string
-  ): Promise<string> {
-    log.info(
-      'Cloudflare R2 Storage Adapter: save():',
-      'fileInfo:',
-      fileInfo,
-      'targetDir:',
-      targetDir
-    );
-
-    let isImport = false;
-    if (targetDir) {
-      log.info('Cloudflare R2 Storage Adapter: save(): Detected import.');
-      isImport = true;
-      fileInfo.name = path.basename(fileInfo.name);
-      fileInfo.ext = path.extname(fileInfo.name);
-    }
-
-    let directory = this.getTargetDir(this.pathPrefix);
-
-    // getTargetDir adds year/month. For import we want the original path
-    if (isImport) {
-      directory =
-        this.contentPrefix +
-        fileInfo.newPath?.split('/').slice(0, -1).join('/');
-    }
-
-    return new Promise((resolve, reject) => {
-      if (
-        !this.saveOriginal &&
-        this.isOriginalImage(fileInfo) &&
-        this.ghostResize &&
-        !isImport
-      ) {
-        log.info(
-          'Cloudflare R2 Storage Adapter: save(): discarding original: ',
-          fileInfo.name
-        );
-        // Not sure if the URL for the original image is used.
-        // Should only be used if imageOptimization__resize is true since then the original (*_o.jpg) is not used.
-        resolve('');
-        return;
+      )) as {Body?: Readable & {transformToByteArray(): Promise<Uint8Array>}};
+      if (!response.Body) {
+        throw new Error(`Could not read file: ${options.path}`);
       }
-
-      let uuid: string | null = null;
-      if (this.uuidName && !isImport) {
-        uuid = forceUuid || uuidv4();
-      }
-
-      Promise.all([
-        this.getUniqueFileName(fileInfo, directory, uuid),
-        readFileAsync(fileInfo.path),
-      ])
-        .then(([filePathR2, fileBuffer]) => {
-          if (fileInfo.type === '' || fileInfo.type === undefined) {
-            const mimeType = mime.getType(fileInfo.path);
-            if (mimeType) {
-              log.debug('Detected mimeType:', mimeType);
-              fileInfo.type = mimeType;
-            }
-          }
-          log.debug(
-            'Cloudflare R2 Storage Adapter: save(): saving',
-            filePathR2
-          );
-
-          let metadata = {};
-          if (this.saveOrigNameMetadata) {
-            if (isImport) {
-              metadata = {original_name: path.basename(fileInfo.name)};
-            } else {
-              if (fileInfo.originalname === undefined) {
-                throw new Error(
-                  'save(): originalname is not defined for non import, could not save original name metadata'
-                );
-              }
-              metadata = {original_name: path.basename(fileInfo.originalname)};
-            }
-          }
-          this.S3.send(
-            new PutObjectCommand({
-              Bucket: this.bucket,
-              Body: fileBuffer,
-              ContentType: fileInfo.type,
-              CacheControl: `max-age=${30 * 24 * 60 * 60}`,
-              Key: stripLeadingSlash(filePathR2),
-              Metadata: metadata,
-            })
-          ).then(
-            () => {
-              log.info('Saved', filePathR2);
-              if (
-                ((this.ghostResize && !this.isOriginalImage(fileInfo)) ||
-                  (!this.ghostResize && this.isOriginalImage(fileInfo)) ||
-                  isImport) &&
-                this.responsiveImages &&
-                this.storageType === StorageType.Images
-              ) {
-                log.info('Generating different image sizes...');
-                this.saveResizedImages(fileInfo, fileBuffer, uuid, isImport)
-                  .then(() => {
-                    log.info('Generating different image sizes... Done');
-                    resolve(`${this.domain}/${stripLeadingSlash(filePathR2)}`);
-                  })
-                  .catch(reason => {
-                    reject(reason);
-                  });
-              } else {
-                resolve(`${this.domain}/${stripLeadingSlash(filePathR2)}`);
-              }
-            },
-            reason => {
-              reject(reason);
-            }
-          );
-        })
-        .catch(err => {
-          log.debug(err);
-          reject(err);
+      return response.Body;
+    } catch (error) {
+      if (isNotFound(error)) {
+        // Shaped like Ghost's NotFoundError so Ghost answers 404, not 500.
+        throw Object.assign(new Error(`Could not read file: ${options.path}`), {
+          code: 'ENOENT',
+          errorType: 'NotFoundError',
+          statusCode: 404,
         });
-    });
+      }
+      throw error;
+    }
   }
 
-  serve(): Handler {
+  async read(options: StorageBase.ReadOptions): Promise<Buffer> {
+    const body = await this.getObjectBody(options);
+    return Buffer.from(await body.transformToByteArray());
+  }
+
+  async readStream(options: StorageBase.ReadOptions): Promise<Readable> {
+    return this.getObjectBody(options);
+  }
+
+  async delete(fileName: string, targetDir?: string): Promise<void> {
+    const relativePath = this.toRelativePath(
+      targetDir ? path.posix.join(targetDir, fileName) : fileName
+    );
+    const keys = [this.buildKey(relativePath)];
+    if (this.storageType === StorageType.Images && this.responsiveImages) {
+      for (const width of this.resizeWidths) {
+        keys.push(this.buildKey(`size/w${width}/${relativePath}`));
+      }
+    }
+    await Promise.all(
+      keys.map(async key => {
+        try {
+          await this.S3.send(
+            new DeleteObjectCommand({Bucket: this.bucket, Key: key})
+          );
+        } catch (error) {
+          if (!isNotFound(error)) {
+            throw error;
+          }
+        }
+      })
+    );
+    log.info('Deleted', keys[0]);
+  }
+
+  /**
+   * Ghost mounts this at /content/images, /content/media and /content/files.
+   * Redirects old local URLs (newsletters, imports) to the CDN.
+   */
+  serve(): RequestHandler {
     return (req, res, next) => {
-      next();
+      let relativePath: string;
+      try {
+        relativePath = this.toRelativePath(req.path || '');
+      } catch {
+        return next();
+      }
+      if (!relativePath) {
+        return next();
+      }
+      const target = this.urlForKey(this.buildKey(relativePath));
+      // If the CDN domain is the Ghost site itself, redirecting would loop.
+      if (req.get('host') === new URL(target).host) {
+        return next();
+      }
+      return res.redirect(302, target);
     };
   }
 }
 
 module.exports = CloudflareR2Adapter;
+module.exports.default = CloudflareR2Adapter;
+module.exports.resolveConfig = resolveConfig;
+module.exports.StorageType = StorageType;
