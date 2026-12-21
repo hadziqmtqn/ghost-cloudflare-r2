@@ -20,4 +20,4 @@ docker run --rm \
 -e GHOST_STORAGE_ADAPTER_R2_RESIZE_WIDTHS='300,600,1000,1600,400,750,960,1140,1200' \
 -e GHOST_STORAGE_ADAPTER_R2_RESIZE_JPEG_QUALITY='80' \
 -e GHOST_STORAGE_ADAPTER_R2_LOG_LEVEL='debug' \
-node:18.13.0-alpine /ghost-cloudflare-r2/build/scripts/run_content_importer.js
+node:22-alpine /ghost-cloudflare-r2/build/scripts/run_content_importer.js

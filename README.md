@@ -1,14 +1,19 @@
 # Ghost Cloudflare R2 Storage Adapter
 [Cloudflare R2](https://www.cloudflare.com/products/r2/) storage adapter for [Ghost](https://github.com/TryGhost/Ghost).
 
+Supports Ghost 6 (and Ghost 5.x). Requires Node.js 20.9 or newer; Ghost 6 itself requires Node.js 22.
+
 ## Features
-- Save images in Cloudflare R2
-- Supports images, media and files
-- Resize images to emulate [Responsive Images](https://ghost.org/docs/themes/assets/)
-  - Implements `saveRaw` to force ghost to generate the `srcset` attribute for image cards
+- Save images, media and files in Cloudflare R2
+- Implements the full Ghost 6 storage contract: `save`, `saveRaw`, `exists`, `read`, `readStream`, `delete`, `urlToPath`, `serve`
+  - Ghost's `_o` original images, video thumbnails and the content importer store into R2
+  - With responsive images on, bookmark (oEmbed) thumbnails and the external media inliner also store images into R2 (see below)
+- Large media and files are sent as multipart uploads (32 MiB threshold, 16 MiB parts)
+- Pre-generate resized images (`size/wN/...`) for [Responsive Images](https://ghost.org/docs/themes/assets/)
 - Save images and media using UUID as name
-- Compress resized images
-- Written in TypeScript for maintainability
+- Redirect old `/content/images|media|files/...` URLs on the Ghost site to the CDN
+- Fails at Ghost boot (not on first upload) when required settings are missing
+- Written in TypeScript
 
 ## Installation
 The adapter can be installed using npm or Docker.
@@ -18,13 +23,13 @@ The adapter can be installed using npm or Docker.
 # Starting from the Ghost base directory
 mkdir -p content/adapters/storage
 cd content/adapters/storage
-git clone https://github.com/egeldenhuys/ghost-cloudflare-r2
+git clone https://github.com/hadziqmtqn/ghost-cloudflare-r2
 cd ghost-cloudflare-r2
-git checkout v0.1.1
+git checkout v0.2.0
 ```
 
 ### Install using npm
-Requires `npm` to be installed.
+Requires Node.js 20.9+ and `npm`.
 
 ```bash
 npm install
@@ -37,6 +42,9 @@ Requires Docker to be installed. This has the advantage of not requiring you to 
 ```bash
 ./build-in-docker.sh
 ```
+
+The script builds in `node:22-alpine`, so `sharp` is installed for musl. Use it only when Ghost also runs on Alpine; for the
+Debian-based `ghost` images (e.g. `ghost:6-bookworm`), run the npm steps above inside the Ghost container instead.
 
 ## Configuration
 The storage adapter makes use of the following environment variables:
@@ -58,10 +66,11 @@ The storage adapter makes use of the following environment variables:
 | `GHOST_STORAGE_ADAPTER_R2_SAVE_ORIGINAL`           | Save the original unoptimized image. Only applicable if (env `imageOptimization__resize`) is set. Default `true`. Allowed Values `true`, `false`                                                    |
 | `GHOST_STORAGE_ADAPTER_R2_RESIZE_WIDTHS`           | Comma separated list of widths to resize the image when saving. This should match the `srcset` of your theme and any Ghost overrides. Default `300,600,1000,1600,400,750,960,1140,1200`             |
 | `GHOST_STORAGE_ADAPTER_R2_RESIZE_JPEG_QUALITY`     | Quality to use when resizing JPEG images. Default: `80`                                                                                                                                             |
-| `GHOST_STORAGE_ADAPTER_R2_LOG_LEVEL`               | Log level for the storage adapter. Default `info`. Allowed values `debug`, `info`, `warn`, `error`                                                                                                  |
-| `GHOST_STORAGE_ADAPTER_R2_SAVE_ORIG_NAME_METADATA` | Save the original file name in the object Metadata under the key `original_name`. Useful for correlating original images to images with UUID names. Default `false`. Allowed values `true`, `false` |
+| `GHOST_STORAGE_ADAPTER_R2_LOG_LEVEL`               | Log level for the storage adapter. Default `info`. Allowed values `trace`, `debug`, `info`, `warn`, `error`, `silent`                                                                              |
+| `GHOST_STORAGE_ADAPTER_R2_SAVE_ORIG_NAME_METADATA` | Save the original file name in the object Metadata under the key `original_name`. Useful for correlating original images to images with UUID names. Non-ASCII names are URI-encoded. Default `false`. Allowed values `true`, `false` |
+| `GHOST_STORAGE_ADAPTER_R2_FORCE_PATH_STYLE`        | Use path-style bucket URLs. Only needed for other S3-compatible servers (e.g. MinIO). Default `false`                                                                                               |
 
-All environment variables can also be used as keys in the JSON config.
+All environment variables can also be used as keys in the JSON config. Environment variables take precedence over the JSON config.
 The following Ghost configuration is required to activate the plugin for `images`, `media`, and `files`:
 Alternatively they can be specified as environment variables (See docker-compose example below).
 ```json
@@ -82,15 +91,36 @@ Alternatively they can be specified as environment variables (See docker-compose
 }
 ```
 
-The section for `media` and `files` and be removed if the adapter should not handle those types.
-Note: this is an undocumented syntax and might change in future Ghost releases (tested on 5.30.1).
+The section for `media` and `files` can be removed if the adapter should not handle those types.
+Tested against the storage adapter contract of Ghost 6.x.
 See [Configuring Storage Adapters](https://ghost.org/docs/config/#storage-adapters) for more details.
+
+### Responsive images (`srcset`) on Ghost 6
+Ghost 6 only writes `srcset` and `/size/wN/` URLs for images it recognises as its own. For images on the CDN, that means setting Ghost's
+`urls:image` config (env `urls__image`) to the CDN base, including `GHOST_STORAGE_ADAPTER_R2_CONTENT_PREFIX` if you use one:
+
+```yaml
+urls__image: https://cdn.example.com          # or https://cdn.example.com/blog_data with a content prefix
+GHOST_STORAGE_ADAPTER_R2_RESPONSIVE_IMAGES: true
+```
+
+When `urls:image` points at the CDN, enable `GHOST_STORAGE_ADAPTER_R2_RESPONSIVE_IMAGES` so the `size/wN/` files exist,
+and make `GHOST_STORAGE_ADAPTER_R2_RESIZE_WIDTHS` cover the widths in your theme's `image_sizes` and Ghost's `imageOptimization:contentImageSizes`.
+Without `urls:image`, Ghost does not generate size URLs for CDN images, and resized copies are not needed.
+
+Ghost decides whether to write `srcset` by checking whether the images storage has a `saveRaw` method. So the images storage
+only exposes `saveRaw` when `GHOST_STORAGE_ADAPTER_R2_RESPONSIVE_IMAGES` is `true`. With it off, Ghost keeps bookmark (oEmbed)
+thumbnails on the provider's URL, and the external media inliner logs and skips images. Media and files storage always have `saveRaw`.
 
 ### Redirects for backwards compatibility
 If your blog is already live, and you have sent out newsletters with images, then you no longer have control over the image URLs in the emails.
 The URLs will be pointing to `example.com/content/images/*` but you want to serve them from the CDN `cdn.example.com/content/images/*`.
 
-One solution is to use [Ghost Redirects](https://ghost.org/tutorials/implementing-redirects/) (assuming your content has been copied to the CDN):
+The adapter handles this automatically: Ghost routes `/content/images/*`, `/content/media/*` and `/content/files/*` to the adapter,
+which answers with a `302` redirect to the same path on `GHOST_STORAGE_ADAPTER_R2_DOMAIN` (assuming your content has been copied to the CDN, e.g. with the content importer below).
+No redirect is sent when `GHOST_STORAGE_ADAPTER_R2_DOMAIN` is the Ghost site itself.
+
+Alternatively you can use [Ghost Redirects](https://ghost.org/tutorials/implementing-redirects/):
 ```yaml
 # Temporary redirect if you might be changing the CDN in the future
 302:
@@ -130,10 +160,23 @@ environment:
   GHOST_STORAGE_ADAPTER_R2_SAVE_ORIG_NAME_METADATA: false  # optional. Default: false
 ```
 
+## Content importer
+`scripts/run_content_importer.ts` uploads an existing `content/images` directory to R2, keeping the original paths and
+overwriting existing objects, so it can be re-run safely. See `run-importer-docker.sh`.
+
 ## Testing
-The tests require a S3 compatible endpoint. A docker-compose file for [MinIO](https://min.io/) has been included to run
-a local instance for testing.
+```bash
+npm test   # compile, unit tests, lint
+```
 
-Also note that the tests will generate random images in `/tmp`.
+Unit tests use an in-memory S3 fake and replay the calls Ghost 6 makes (image upload with `_o` originals, video thumbnails,
+the importer, oEmbed `saveRaw`, CSV import staging). They need no network.
 
-The tests can be refactored and improved.
+`test/integration.test.ts` runs against a real S3-compatible endpoint and is skipped unless `R2_INTEGRATION_ENDPOINT` is set:
+
+```bash
+docker compose -f test/docker-compose.yml up -d
+R2_INTEGRATION_ENDPOINT=http://127.0.0.1:9000 npx jest integration
+```
+
+`R2_INTEGRATION_BUCKET`, `R2_INTEGRATION_ACCESS_KEY_ID` and `R2_INTEGRATION_SECRET_ACCESS_KEY` override the MinIO defaults.
