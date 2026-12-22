@@ -260,6 +260,8 @@ describe('save(): responsive images', () => {
     expect(s3.keys()).toEqual([
       `content/images/${yearMonth}/wide.jpg`,
       `content/images/size/w1000/${yearMonth}/wide.jpg`,
+      `content/images/size/w256h256/${yearMonth}/wide.jpg`,
+      `content/images/size/w256h256/format/jpeg/${yearMonth}/wide.jpg`,
       `content/images/size/w300/${yearMonth}/wide.jpg`,
       `content/images/size/w600/${yearMonth}/wide.jpg`,
     ]);
@@ -320,6 +322,140 @@ describe('save(): responsive images', () => {
     );
     expect(copy?.body.toString()).toBe(svg);
     expect(copy?.contentType).toBe('image/svg+xml');
+  });
+});
+
+describe('save(): publication icon size', () => {
+  // Ghost always requests the icon at a w256h256 size: lib/image/blog-icon.js
+  // for the site, output/settings.js for Ghost Admin. The upload itself does
+  // not say it is an icon, so every image that could become one needs them.
+  const adminKey = (name: string) =>
+    `content/images/size/w256h256/${yearMonth}/${name}`;
+  const siteKey = (name: string, format: string) =>
+    `content/images/size/w256h256/format/${format}/${yearMonth}/${name}`;
+
+  test('png: one 256x256 copy serves both the site and Ghost Admin', async () => {
+    const {adapter, s3} = makeAdapter(RESPONSIVE);
+    const file = await writeImage(path.join(tmpDir(), 'up'), 1266, 1266, 'png');
+
+    await adapter.save({name: 'icon.png', path: file, type: 'image/png'});
+
+    const icon = s3.objects.get(adminKey('icon.png'))!;
+    expect(icon.contentType).toBe('image/png');
+    expect(await sharp(icon.body).metadata()).toMatchObject({
+      format: 'png',
+      width: 256,
+      height: 256,
+    });
+    expect(s3.keys().filter(k => k.includes('/format/'))).toEqual([]);
+  });
+
+  test('jpg: the site asks for format/jpeg, Ghost Admin for the plain size', async () => {
+    const {adapter, s3} = makeAdapter(RESPONSIVE);
+    const file = await writeImage(path.join(tmpDir(), 'up'), 800, 600);
+
+    await adapter.save({name: 'icon.jpg', path: file});
+
+    for (const key of [adminKey('icon.jpg'), siteKey('icon.jpg', 'jpeg')]) {
+      const icon = s3.objects.get(key)!;
+      expect(icon.contentType).toBe('image/jpeg');
+      expect(await sharp(icon.body).metadata()).toMatchObject({
+        format: 'jpeg',
+        width: 256,
+        height: 256,
+      });
+    }
+  });
+
+  test('webp: the site copy is converted to png', async () => {
+    const {adapter, s3} = makeAdapter(RESPONSIVE);
+    const file = writeFile(
+      path.join(tmpDir(), 'up'),
+      await sharp({
+        create: {width: 300, height: 300, channels: 3, background: 'red'},
+      })
+        .webp()
+        .toBuffer()
+    );
+
+    await adapter.save({name: 'icon.webp', path: file, type: 'image/webp'});
+
+    const admin = s3.objects.get(adminKey('icon.webp'))!;
+    expect(admin.contentType).toBe('image/webp');
+    expect((await sharp(admin.body).metadata()).format).toBe('webp');
+    const site = s3.objects.get(siteKey('icon.webp', 'png'))!;
+    expect(site.contentType).toBe('image/png');
+    expect((await sharp(site.body).metadata()).format).toBe('png');
+  });
+
+  test('svg: copied for Ghost Admin, rendered to png for the site', async () => {
+    const {adapter, s3} = makeAdapter(RESPONSIVE);
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60"><rect width="60" height="60"/></svg>';
+    const file = writeFile(path.join(tmpDir(), 'up'), svg);
+
+    await adapter.save({name: 'icon.svg', path: file});
+
+    const admin = s3.objects.get(adminKey('icon.svg'))!;
+    expect(admin.body.toString()).toBe(svg);
+    expect(admin.contentType).toBe('image/svg+xml');
+    const site = s3.objects.get(siteKey('icon.svg', 'png'))!;
+    expect(site.contentType).toBe('image/png');
+    expect((await sharp(site.body).metadata()).width).toBe(256);
+  });
+
+  test('ico: copied unchanged for Ghost Admin; the site uses the original', async () => {
+    const {adapter, s3} = makeAdapter(RESPONSIVE);
+    const file = writeFile(path.join(tmpDir(), 'up'), 'ico-bytes');
+
+    await adapter.save({name: 'icon.ico', path: file});
+
+    expect(s3.objects.get(adminKey('icon.ico'))!.body.toString()).toBe(
+      'ico-bytes'
+    );
+    expect(s3.keys().filter(k => k.includes('/format/'))).toEqual([]);
+  });
+
+  test('icons smaller than 256px are not enlarged', async () => {
+    const {adapter, s3} = makeAdapter(RESPONSIVE);
+    const file = await writeImage(path.join(tmpDir(), 'up'), 60, 60, 'png');
+    await adapter.save({name: 'small.png', path: file});
+    const icon = s3.objects.get(adminKey('small.png'))!;
+    expect((await sharp(icon.body).metadata()).width).toBe(60);
+  });
+
+  test('an svg that cannot be rendered is still uploaded', async () => {
+    const {adapter, s3} = makeAdapter(RESPONSIVE);
+    const file = writeFile(path.join(tmpDir(), 'up'), '<svg');
+
+    await expect(
+      adapter.save({name: 'broken.svg', path: file})
+    ).resolves.toContain('/broken.svg');
+    expect(s3.keys()).toContain(adminKey('broken.svg'));
+    expect(s3.keys()).not.toContain(siteKey('broken.svg', 'png'));
+  });
+
+  test('no icon size without responsive images or for the _o original', async () => {
+    const off = makeAdapter();
+    const file = await writeImage(path.join(tmpDir(), 'up'), 300, 300, 'png');
+    await off.adapter.save({name: 'icon.png', path: file});
+    expect(off.s3.keys()).toEqual([`content/images/${yearMonth}/icon.png`]);
+
+    const on = makeAdapter(RESPONSIVE);
+    await on.adapter.save({name: 'icon_o.png', path: file}, yearMonth);
+    expect(on.s3.keys()).toEqual([`content/images/${yearMonth}/icon_o.png`]);
+  });
+
+  test('delete removes the converted copy too', async () => {
+    const {adapter, s3} = makeAdapter(RESPONSIVE);
+    const file = writeFile(
+      path.join(tmpDir(), 'up'),
+      '<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60"/>'
+    );
+    const url = await adapter.save({name: 'gone.svg', path: file});
+    expect(s3.keys()).toContain(siteKey('gone.svg', 'png'));
+    await adapter.delete(adapter.urlToPath(url));
+    expect(s3.keys()).toEqual([]);
   });
 });
 
@@ -521,7 +657,7 @@ describe('saveRaw(), read(), exists(), delete()', () => {
     const {adapter, s3} = makeAdapter(RESPONSIVE);
     const file = await writeImage(path.join(tmpDir(), 'tmp'), 400, 300);
     const url = await adapter.save({name: 'gone.jpg', path: file});
-    expect(s3.keys().length).toBe(4);
+    expect(s3.keys().length).toBe(6);
 
     await adapter.delete(adapter.urlToPath(url));
     expect(s3.keys()).toEqual([]);

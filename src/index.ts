@@ -129,6 +129,24 @@ const RESIZABLE_EXTENSIONS = new Set([
   '.tiff',
 ]);
 
+// Ghost always requests the publication icon at this size: the site through
+// lib/image/blog-icon.js, Ghost Admin through the settings API.
+const ICON_SIZE = 256;
+const ICON_SIZE_DIR = `size/w${ICON_SIZE}h${ICON_SIZE}`;
+
+// Upload extensions Ghost accepts for an icon, with the format the site asks
+// for when that differs from the file's own (`getIconExt()` in blog-icon.js).
+const ICON_SITE_FORMATS = new Map<string, 'jpeg' | 'png' | undefined>([
+  ['.png', undefined],
+  ['.jpeg', undefined],
+  ['.ico', undefined],
+  ['.jpg', 'jpeg'],
+  ['.gif', 'png'],
+  ['.svg', 'png'],
+  ['.svgz', 'png'],
+  ['.webp', 'png'],
+]);
+
 function setLogLevel(logger: Logger, envVariable: string) {
   const level = process.env[envVariable] || '';
   if (['trace', 'debug', 'info', 'warn', 'error', 'silent'].includes(level)) {
@@ -722,7 +740,8 @@ export default class CloudflareR2Adapter extends StorageBase {
 
   /**
    * Writes `size/w{width}/<relativePath>` for every configured width, the
-   * layout Ghost uses for `srcset` and the `img_url size=` theme helper.
+   * layout Ghost uses for `srcset` and the `img_url size=` theme helper, plus
+   * the size Ghost uses for the publication icon.
    */
   async saveResizedImages(
     relativePath: string,
@@ -732,8 +751,9 @@ export default class CloudflareR2Adapter extends StorageBase {
     const ext = path.extname(relativePath).toLowerCase();
     const resizable = RESIZABLE_EXTENSIONS.has(ext);
 
-    await Promise.all(
-      this.resizeWidths.map(async width => {
+    await Promise.all([
+      this.saveIconSizes(relativePath, buffer, contentType),
+      ...this.resizeWidths.map(async width => {
         let output = buffer;
         if (resizable) {
           let image = sharp(buffer, {animated: ext === '.gif'})
@@ -747,7 +767,83 @@ export default class CloudflareR2Adapter extends StorageBase {
         const key = this.buildKey(`size/w${width}/${relativePath}`);
         await this.putObject(key, output, contentType);
         log.debug('Saved', key);
-      })
+      }),
+    ]);
+  }
+
+  /**
+   * Paths Ghost requests when `relativePath` is the publication icon: the plain
+   * size (Ghost Admin) and, for some formats, a converted copy (the site).
+   */
+  private iconPaths(relativePath: string) {
+    const ext = path.extname(relativePath).toLowerCase();
+    if (!ICON_SITE_FORMATS.has(ext)) {
+      return undefined;
+    }
+    const format = ICON_SITE_FORMATS.get(ext);
+    return {
+      plain: `${ICON_SIZE_DIR}/${relativePath}`,
+      converted: format && {
+        path: `${ICON_SIZE_DIR}/format/${format}/${relativePath}`,
+        format,
+      },
+    };
+  }
+
+  /**
+   * Icon URLs point straight at the CDN, so Ghost never gets the chance to
+   * create these sizes on demand. `save()` is not told what an upload is for,
+   * so they are written for every image that could be chosen as the icon.
+   */
+  private async saveIconSizes(
+    relativePath: string,
+    buffer: Buffer,
+    contentType?: string
+  ): Promise<void> {
+    const paths = this.iconPaths(relativePath);
+    if (!paths) {
+      return;
+    }
+    const ext = path.extname(relativePath).toLowerCase();
+    const resize = (animated: boolean, withoutEnlargement: boolean) =>
+      sharp(buffer, {animated}).rotate().resize({
+        width: ICON_SIZE,
+        height: ICON_SIZE,
+        withoutEnlargement,
+      });
+
+    let plain = buffer;
+    if (RESIZABLE_EXTENSIONS.has(ext)) {
+      const image = resize(ext === '.gif', true);
+      plain = await (
+        ext === '.jpg' || ext === '.jpeg'
+          ? image.jpeg({quality: this.jpegQuality})
+          : image
+      ).toBuffer();
+    }
+    await this.putObject(this.buildKey(paths.plain), plain, contentType);
+
+    if (!paths.converted) {
+      return;
+    }
+    const {format, path: convertedPath} = paths.converted;
+    let converted = plain;
+    if (format === 'png') {
+      try {
+        // Vector icons have no pixels to lose, so they may be enlarged.
+        converted = await resize(false, !ext.startsWith('.svg'))
+          .png()
+          .toBuffer();
+      } catch (error) {
+        // An SVG sharp cannot render is still a valid upload.
+        log.warn('Could not create the icon size of', relativePath, error);
+        return;
+      }
+    }
+    await this.putObject(
+      this.buildKey(convertedPath),
+      converted,
+      FORMAT_CONTENT_TYPES[format]
     );
   }
 
@@ -799,6 +895,13 @@ export default class CloudflareR2Adapter extends StorageBase {
     if (this.storageType === StorageType.Images && this.responsiveImages) {
       for (const width of this.resizeWidths) {
         keys.push(this.buildKey(`size/w${width}/${relativePath}`));
+      }
+      const icon = this.iconPaths(relativePath);
+      if (icon) {
+        keys.push(this.buildKey(icon.plain));
+        if (icon.converted) {
+          keys.push(this.buildKey(icon.converted.path));
+        }
       }
     }
     await Promise.all(

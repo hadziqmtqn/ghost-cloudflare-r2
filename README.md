@@ -106,7 +106,12 @@ GHOST_STORAGE_ADAPTER_R2_RESPONSIVE_IMAGES: true
 
 When `urls:image` points at the CDN, enable `GHOST_STORAGE_ADAPTER_R2_RESPONSIVE_IMAGES` so the `size/wN/` files exist,
 and make `GHOST_STORAGE_ADAPTER_R2_RESIZE_WIDTHS` cover the widths in your theme's `image_sizes` and Ghost's `imageOptimization:contentImageSizes`.
-Without `urls:image`, Ghost does not generate size URLs for CDN images, and resized copies are not needed.
+Without `urls:image`, Ghost does not generate `srcset` for CDN images.
+
+Ghost always requests the publication icon (favicon) at `/size/w256h256/`, sometimes converted (`/size/w256h256/format/png/`), with or without
+`urls:image`. With `GHOST_STORAGE_ADAPTER_R2_RESPONSIVE_IMAGES` on, the adapter also writes these sizes for every JPEG, PNG, WebP, GIF, SVG and ICO
+upload, because Ghost does not tell it which one is the icon. They do not need to be in `GHOST_STORAGE_ADAPTER_R2_RESIZE_WIDTHS`. With responsive
+images off, the icon returns 404 from the CDN. For an icon uploaded with an earlier version, upload it again.
 
 Ghost decides whether to write `srcset` by checking whether the images storage has a `saveRaw` method. So the images storage
 only exposes `saveRaw` when `GHOST_STORAGE_ADAPTER_R2_RESPONSIVE_IMAGES` is `true`. With it off, Ghost keeps bookmark (oEmbed)
