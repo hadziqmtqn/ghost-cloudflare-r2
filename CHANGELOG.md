@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-22
+
+### Fixed
+- The publication icon (favicon) returned 404 from the CDN after an upload. Ghost requests it at `size/w256h256/` and, for JPG, GIF, SVG and WebP, at `size/w256h256/format/<jpeg|png>/`; both are now written when `RESPONSIVE_IMAGES` is on, and removed by `delete()`. Upload an existing icon again to create them.
+
 ## [0.2.0] - 2026-12-21
 
 Ghost 6 support. Requires Node.js 20.9+.

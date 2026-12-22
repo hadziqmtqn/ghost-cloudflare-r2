@@ -56,6 +56,8 @@ describe('ContentImporter', () => {
     expect(s3.keys()).toEqual([
       'content/images/2021/08/a.jpg',
       'content/images/2021/08/a_o.jpg',
+      'content/images/size/w256h256/2021/08/a.jpg',
+      'content/images/size/w256h256/format/jpeg/2021/08/a.jpg',
       'content/images/size/w300/2021/08/a.jpg',
       'content/images/size/w600/2021/08/a.jpg',
     ]);

@@ -30,6 +30,7 @@ Read the Ghost source before changing behaviour (`npm pack ghost@6` and look in 
 - A `targetDir` does not mean "import": it is also used for `_o` originals and media thumbnails. Only uploads without `targetDir` get a UUID name.
 - `_o` originals are detected by name (`*_o.ext`) and a path not ending in `_processed`; they never get responsive sizes.
 - Responsive sizes go to `size/w<width>/<relative path>` with the same name as the original (no uniqueness suffix), `withoutEnlargement`.
+- Every image Ghost accepts as a publication icon also gets `size/w256h256/<relative path>` and, for jpg/gif/svg/webp, `size/w256h256/format/<jpeg|png>/<relative path>` (Ghost's `lib/image/blog-icon.js` and `output/settings.js`). `save()` is not told that an upload is an icon.
 - Config precedence: env var > JSON config > default; explicit `false` must survive. Do not mutate the config object Ghost passes in.
 - `exists()` returns `false` only for 404/NotFound; other errors propagate.
 - The images storage exposes `saveRaw` only when responsive images are on: Ghost reads `typeof saveRaw === 'function'` as "emit srcset". Media/files always have it.
